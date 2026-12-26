@@ -1,31 +1,11 @@
 import * as vscode from 'vscode';
-import * as DiffMatchPatch from 'diff-match-patch';
+import * as fs from 'fs';
 import { minimatch } from 'minimatch';
 import { BaseSCM, CommitItem, SettingItem } from ".";
 import { VirtualFileSystem, parseUri } from '../core/remoteFileSystemProvider';
+import { LocalFolderSide, ReplicaSide, ReplicaSyncEngine, SyncReport } from './replicaSync';
 
 const IGNORE_SETTING_KEY = 'ignore-patterns';
-
-type FileCache = {date:number, hash:number};
-
-/**
- * Returns a hash code from a string
- * @param  {String} str The string to hash.
- * @return {Number}    A 32bit integer
- * @see http://werxltd.com/wp/2010/05/13/javascript-implementation-of-javas-string-hashcode-method/
- */
-function hashCode(content?: Uint8Array): number {
-    if (content===undefined) { return -1; }
-    const str = new TextDecoder().decode(content);
-
-    let hash = 0;
-    for (let i = 0, len = str.length; i < len; i++) {
-        const chr = str.charCodeAt(i);
-        hash = (hash << 5) - hash + chr;
-        hash |= 0; // Convert to 32bit integer
-    }
-    return hash;
-}
 
 /**
  * A SCM which tracks exact the changes from the vfs.
@@ -36,8 +16,11 @@ export class LocalReplicaSCMProvider extends BaseSCM {
 
     public readonly iconPath: vscode.ThemeIcon = new vscode.ThemeIcon('folder-library');
 
-    private bypassCache: Map<string, [FileCache,FileCache]> = new Map();
-    private baseCache: {[key:string]: Uint8Array} = {};
+    private engine?: ReplicaSyncEngine;
+    private conflictNotice?: ReturnType<typeof setTimeout>;
+    private logWrites: Promise<void> = Promise.resolve();
+    /** Settles when the first full sync has ended, in whatever way. */
+    public firstSyncDone: Promise<void> = Promise.resolve();
     private vfsWatcher?: vscode.FileSystemWatcher;
     private localWatcher?: vscode.FileSystemWatcher;
     private ignorePatterns: string[] = [
@@ -166,175 +149,270 @@ export class LocalReplicaSCMProvider extends BaseSCM {
         return false;
     }
 
-    private setBypassCache(relPath: string, content?: Uint8Array, action?: 'push'|'pull') {
-        const date = Date.now();
-        const hash = hashCode(content);
-        const cache = this.bypassCache.get(relPath) || [undefined,undefined];
-        // update the push/pull cache
-        if (action==='push') {
-            cache[0] = {date, hash};
-            cache[1] = cache[1] ?? {date, hash};
-        } else if (action==='pull') {
-            cache[1] = {date, hash};
-            cache[0] = cache[0] ?? {date, hash};
-        } else {
-            cache[0] = {date, hash};
-            cache[1] = {date, hash};
-        }
-        // write back to the cache
-        this.bypassCache.set(relPath, cache as [FileCache,FileCache]);
+    private isRemoteNotFound(error: any): boolean {
+        return error?.code==='FileNotFound' || error?.code==='ENOENT'
+            || /FileNotFound|EntryNotFound|ENOENT/.test(`${error?.name} ${error?.message}`);
     }
 
-    private shouldPropagate(action: 'push'|'pull', relPath: string, content?: Uint8Array): boolean {
-        const now = Date.now();
-        const cache = this.bypassCache.get(relPath);
-        if (cache) {
-            const thisHash = hashCode(content);
-            // console.log(action, relPath, `[${cache[0].hash}, ${cache[1].hash}]`, thisHash);
-            if (action==='push' && cache[0].hash===thisHash) { return false; }
-            if (action==='pull' && cache[1].hash===thisHash) { return false; }
-            if (cache[0].hash!==cache[1].hash) {
-                if (action==='push' && now-cache[0].date<500 || action==='pull' && now-cache[1].date<500) {
-                    this.setBypassCache(relPath, content, action);
-                    return true;
+    /** The project on the server, as one side of the sync. */
+    private get remoteSide(): ReplicaSide {
+        const uriOf = (relPath: string) => this.vfs.pathToUri(relPath);
+        const names = async (folder: string) => (await vscode.workspace.fs.readDirectory(uriOf(folder))).map(([name]) => name);
+        return {
+            list: async (skip) => {
+                // breadth-first search for the files
+                const files: string[] = [];
+                const queue: string[] = ['/'];
+                while (queue.length!==0) {
+                    const nextRoot = queue.shift()!;
+                    const items = await vscode.workspace.fs.readDirectory(uriOf(nextRoot));
+                    for (const [name, type] of items) {
+                        const relPath = nextRoot + name;
+                        if (skip(relPath)) { continue; }
+                        if (type===vscode.FileType.Directory) {
+                            queue.push(relPath+'/');
+                        } else {
+                            files.push(relPath);
+                        }
+                    }
                 }
-                this.setBypassCache(relPath, content, action);
-                return false;
-            }
-        }
-        this.setBypassCache(relPath, content, action);
-        return true;
+                return files;
+            },
+            read: async (relPath) => {
+                try {
+                    return await vscode.workspace.fs.readFile(uriOf(relPath));
+                } catch (error) {
+                    if (this.isRemoteNotFound(error)) { return undefined; }
+                    // A failed download must not be taken for a missing file: ask the folder.
+                    const index = relPath.lastIndexOf('/');
+                    let siblings: string[];
+                    try {
+                        siblings = await names(relPath.slice(0, index+1));
+                    } catch (listError) {
+                        if (this.isRemoteNotFound(listError)) { return undefined; }
+                        throw error;
+                    }
+                    if (!siblings.includes(relPath.slice(index+1))) { return undefined; }
+                    throw error;
+                }
+            },
+            write: async (relPath, content) => {
+                await vscode.workspace.fs.writeFile(uriOf(relPath), content);
+            },
+            remove: async (relPath) => {
+                await vscode.workspace.fs.delete(uriOf(relPath), {recursive: false});
+            },
+            removeDirIfEmpty: async (relPath) => {
+                try {
+                    if ((await names(relPath + '/')).length===0) {
+                        await vscode.workspace.fs.delete(uriOf(relPath), {recursive: true});
+                    }
+                } catch {
+                    // not a folder, or already gone
+                }
+            },
+        };
     }
 
-    private async overwrite(root: string='/'): Promise<boolean|undefined> {
-        return await vscode.window.withProgress({
+    private createEngine(): ReplicaSyncEngine {
+        return new ReplicaSyncEngine({
+            local: new LocalFolderSide(this.baseUri.fsPath),
+            remote: this.remoteSide,
+            stateDir: vscode.Uri.joinPath(this.baseUri, '.overleaf').fsPath,
+            isIgnored: relPath => this.matchIgnorePatterns(relPath),
+            onConflict: () => this.scheduleConflictNotice(),
+            onError: (relPath, error) => {
+                this.log(`[failed] "${relPath}": ${String((error as Error)?.message ?? error)}`);
+                this.updateStatus();
+            },
+            log: message => this.log(message),
+        });
+    }
+
+    /** Keeps what the sync did in ".overleaf/sync.log", so a problem can be traced afterwards. */
+    private log(message: string) {
+        const line = `${new Date().toISOString()} ${message}`;
+        console.log(line);
+        const file = vscode.Uri.joinPath(this.baseUri, '.overleaf/sync.log').fsPath;
+        this.logWrites = this.logWrites.then(async () => {
+            const size = await fs.promises.stat(file).then(stat => stat.size, () => 0);
+            if (size > 1024*1024) { await fs.promises.rename(file, file + '.old'); }
+            await fs.promises.appendFile(file, line + '\n');
+        }).catch(() => {});
+    }
+
+    private updateStatus() {
+        const count = this.engine?.conflicts.length ?? 0;
+        this.status = count===0 ? {status: 'idle', message: ''}
+            : {status: 'need-attention', message: vscode.l10n.t('{count} sync conflicts', {count})};
+    }
+
+    private listOf(files: string[]): string {
+        return files.slice(0, 5).join(', ') + (files.length>5 ? ', ...' : '');
+    }
+
+    /**
+     * Sync every file of both sides.
+     * Resolves to `undefined` when cancelled.
+     */
+    private async syncAll(): Promise<SyncReport|undefined> {
+        const engine = this.engine;
+        if (engine===undefined) { return undefined; }
+        const report = await vscode.window.withProgress({
             location: vscode.ProgressLocation.Notification,
             title: vscode.l10n.t('Sync Files'),
             cancellable: true,
         }, async (progress, token) => {
-            // breadth-first search for the files
-            const files: [string,string][] = [];
-            const queue: string[] = [root];
-            while (queue.length!==0) {
-                const nextRoot = queue.shift();
-                const vfsUri = this.vfs.pathToUri(nextRoot!);
-                const items = await vscode.workspace.fs.readDirectory(vfsUri);
-                if (token.isCancellationRequested) { return undefined; }
-                //
-                for (const [name, type] of items) {
-                    const relPath = nextRoot + name;
-                    if (this.matchIgnorePatterns(relPath)) {
-                        continue;
-                    }
-                    if (type === vscode.FileType.Directory) {
-                        queue.push(relPath+'/');
-                    } else {
-                        files.push([name, relPath]);
-                    }
-                }
-            }
-
-            // sync the files
-            const total = files.length;
-            for (let i=0; i<total; i++) {
-                const [name, relPath] = files[i];
-                const vfsUri = this.vfs.pathToUri(relPath);
-                if (token.isCancellationRequested) { return false; }
-                progress.report({increment: 100/total, message: relPath});
-                //
-                const baseContent = this.baseCache[relPath];
-                const localContent = await this.readFile(relPath);
-                const remoteContent = await vscode.workspace.fs.readFile(vfsUri);
-                if (baseContent===undefined || localContent===undefined) {
-                    this.setBypassCache(relPath, remoteContent);
-                    await this.writeFile(relPath, remoteContent);
-                } else {
-                    const dmp = new DiffMatchPatch();
-                    const baseContentStr = new TextDecoder().decode(baseContent);
-                    const localContentStr = new TextDecoder().decode(localContent);
-                    const remoteContentStr = new TextDecoder().decode(remoteContent);
-                    // merge local and remote changes
-                    const localPatches = dmp.patch_make( baseContentStr, localContentStr );
-                    const remotePatches = dmp.patch_make( baseContentStr, remoteContentStr );
-                    const [mergedContentStr, _results] = dmp.patch_apply( remotePatches, localContentStr );
-                    // write the merged content to local
-                    const mergedContent = new TextEncoder().encode(mergedContentStr);
-                    await this.writeFile(relPath, mergedContent);
-                    // write the merged content to remote
-                    if (localPatches.length!==0) {
-                        await vscode.workspace.fs.writeFile(vfsUri, mergedContent);
-                    }
-                }
-            }
-
-            return true;
+            return await engine.syncAll({
+                isCancelled: () => token.isCancellationRequested,
+                onProgress: (relPath, _index, total) => progress.report({increment: 100/total, message: relPath}),
+            });
         });
+        this.updateStatus();
+        if (report.cancelled) { return undefined; }
+
+        // the questions below wait for the user, so they do not hold back the sync
+        this.reportFailures(report.failed);
+        if (report.conflicts.length!==0) { this.showConflicts(); }
+        if (report.heldUploads.length!==0) { this.askUploads(engine, report.heldUploads); }
+        if (report.heldDeletes.length!==0) { this.askDeletes(engine, report.heldDeletes); }
+        return report;
     }
 
-    private bypassSync(action:'push'|'pull', type:'update'|'delete', relPath: string, content?: Uint8Array): boolean {
-        // bypass ignore files
-        if (this.matchIgnorePatterns(relPath)) {
-            return true;
-        }
-        // synchronization propagation check
-        if (!this.shouldPropagate(action, relPath, content)) {
-            return true;
-        }
-        // otherwise, log the synchronization
-        console.log(`${new Date().toLocaleString()} [${action}] ${type} "${relPath}"`);
-        return false;
+    private reportFailures(failed: {path: string, error: string}[]) {
+        if (failed.length===0) { return; }
+        failed.forEach(({path, error}) => this.log(`[failed] "${path}": ${error}`));
+        vscode.window.showWarningMessage( vscode.l10n.t('{count} files could not be synced and keep their local content: {files} ({error})', {count: failed.length, files: this.listOf(failed.map(f => f.path)), error: failed[0].error}) );
     }
 
-    private async applySync(action:'push'|'pull', type: 'update'|'delete', relPath:string, fromUri: vscode.Uri, toUri: vscode.Uri) {
-        this.status = {status: action, message: `${type}: ${relPath}`};
+    private async askUploads(engine: ReplicaSyncEngine, files: string[]) {
+        const upload = vscode.l10n.t('Upload'), ignore = vscode.l10n.t('Never Sync Them');
+        const choice = await vscode.window.showInformationMessage(
+            vscode.l10n.t('{count} files in "{path}" are not in the project: {files}. Upload them?', {count: files.length, path: this.baseUri.fsPath, files: this.listOf(files)}),
+            upload, ignore, vscode.l10n.t('Not Now'),
+        );
+        if (choice===upload) {
+            this.reportFailures( await engine.upload(files) );
+        } else if (choice===ignore) {
+            const patterns = this.getSetting<string[]>(IGNORE_SETTING_KEY) || this.ignorePatterns;
+            await this.setSetting(IGNORE_SETTING_KEY, [...new Set([...patterns, ...files])]);
+        }
+    }
 
-        await (async () => {
-            if (type==='delete') {
-                const newContent = undefined;
-                if (this.bypassSync(action, type, relPath, newContent)) { return; }
-                delete this.baseCache[relPath];
-                await vscode.workspace.fs.delete(toUri, {recursive:true});
-            } else {
-                const stat = await vscode.workspace.fs.stat(fromUri);
-                if (stat.type===vscode.FileType.Directory) {
-                    const newContent = new Uint8Array();
-                    if (this.bypassSync(action, type, relPath, newContent)) { return; }
-                    await vscode.workspace.fs.createDirectory(toUri);
-                }
-                else if (stat.type===vscode.FileType.File) {
-                    try {
-                        const newContent = await vscode.workspace.fs.readFile(fromUri);
-                        if (this.bypassSync(action, type, relPath, newContent)) { return; }
-                        await vscode.workspace.fs.writeFile(toUri, newContent);
-                        this.baseCache[relPath] = newContent;
-                        if (action==='push') { await vscode.workspace.fs.readFile(toUri); } // update remote cache
-                    } catch (error) {
-                        console.error(error);
-                    }
-                }
-                else {
-                    console.error(`Unknown file type: ${stat.type}`);
-                }
+    private async askDeletes(engine: ReplicaSyncEngine, files: string[]) {
+        const remove = vscode.l10n.t('Delete in Project'), restore = vscode.l10n.t('Restore Here');
+        const choice = await vscode.window.showWarningMessage(
+            vscode.l10n.t('{count} files were removed from "{path}" while it was not connected: {files}. Delete them in the project too, or restore them here?', {count: files.length, path: this.baseUri.fsPath, files: this.listOf(files)}),
+            remove, restore,
+        );
+        if (choice===remove) {
+            this.reportFailures( await engine.deleteRemote(files) );
+        } else if (choice===restore) {
+            this.reportFailures( await engine.restoreLocal(files) );
+        }
+    }
+
+    private scheduleConflictNotice() {
+        this.updateStatus();
+        if (this.conflictNotice!==undefined) { return; }
+        this.conflictNotice = setTimeout(() => {
+            this.conflictNotice = undefined;
+            this.showConflicts();
+        }, 1000);
+    }
+
+    private async resolveConflicts(files: string[], keep: 'local'|'remote') {
+        const failed: {path: string, error: string}[] = [];
+        for (const relPath of files) {
+            try {
+                await this.engine?.resolveConflict(relPath, keep);
+            } catch (error) {
+                failed.push({path: relPath, error: String((error as Error)?.message ?? error)});
             }
-        })();
+        }
+        this.updateStatus();
+        this.reportFailures(failed);
+    }
 
-        this.status = {status: 'idle', message: ''};
+    /** Tell the user which files changed on both sides, and let them choose a version. */
+    private async showConflicts() {
+        const engine = this.engine;
+        const files = engine?.conflicts ?? [];
+        if (engine===undefined || files.length===0) { return; }
+        if (this.conflictNotice!==undefined) {
+            clearTimeout(this.conflictNotice);
+            this.conflictNotice = undefined;
+        }
+
+        const keepLocal = vscode.l10n.t('Keep Local'), keepRemote = vscode.l10n.t('Keep Project Version'), review = vscode.l10n.t('Review ...');
+        const choice = await vscode.window.showWarningMessage(
+            vscode.l10n.t('{count} files differ between "{path}" and the project, and neither side was changed: {files}. Copies of both versions are in "{dir}".', {count: files.length, path: this.baseUri.fsPath, files: this.listOf(files), dir: engine.conflictDir}),
+            keepLocal, keepRemote, review,
+        );
+        if (choice===keepLocal) {
+            await this.resolveConflicts(files, 'local');
+        } else if (choice===keepRemote) {
+            await this.resolveConflicts(files, 'remote');
+        } else if (choice===review) {
+            const relPath = files.length===1 ? files[0] : await vscode.window.showQuickPick(files, {
+                placeHolder: vscode.l10n.t('Select a file to compare'),
+                ignoreFocusOut: true,
+            });
+            if (relPath===undefined) { return; }
+            await vscode.commands.executeCommand('vscode.diff',
+                this.vfs.pathToUri(relPath),
+                vscode.Uri.joinPath(this.baseUri, relPath),
+                `${relPath} (${vscode.l10n.t('Project')} ↔ ${vscode.l10n.t('Local')})`,
+            );
+            const keep = await vscode.window.showQuickPick([keepLocal, keepRemote, vscode.l10n.t('Decide Later')], {
+                placeHolder: relPath,
+                ignoreFocusOut: true,
+            });
+            if (keep===keepLocal) {
+                await this.resolveConflicts([relPath], 'local');
+            } else if (keep===keepRemote) {
+                await this.resolveConflicts([relPath], 'remote');
+            }
+            if (engine.conflicts.length!==0) { this.showConflicts(); }
+        }
+    }
+
+    private async isDirectory(uri: vscode.Uri): Promise<boolean> {
+        try {
+            return (await vscode.workspace.fs.stat(uri)).type===vscode.FileType.Directory;
+        } catch {
+            return false;
+        }
     }
 
     private async syncFromVFS(vfsUri: vscode.Uri, type: 'update'|'delete') {
         const {pathParts} = parseUri(vfsUri);
         pathParts.at(-1)==='' && pathParts.pop(); // remove the last empty string
         const relPath = ('/' + pathParts.join('/'));
-        const localUri = vscode.Uri.joinPath(this.baseUri, relPath);
-        this.applySync('pull', type, relPath, vfsUri, localUri);
+        if (type==='update' && await this.isDirectory(vfsUri)) {
+            if (!this.matchIgnorePatterns(relPath)) {
+                await vscode.workspace.fs.createDirectory( vscode.Uri.joinPath(this.baseUri, relPath) );
+            }
+            return;
+        }
+        this.engine?.notify(relPath, 'remote');
     }
 
     private async syncToVFS(localUri: vscode.Uri, type: 'update'|'delete') {
         // get relative path to baseUri
         const basePath = this.baseUri.path;
         const relPath = localUri.path.slice(basePath.length);
-        const vfsUri = this.vfs.pathToUri(relPath);
-        this.applySync('push', type, relPath, localUri, vfsUri);
+        if (type==='update' && await this.isDirectory(localUri)) {
+            if (!this.matchIgnorePatterns(relPath) && relPath!=='/.overleaf' && !relPath.startsWith('/.overleaf/') && !await this.engine?.isNested(relPath)) {
+                try {
+                    await vscode.workspace.fs.createDirectory( this.vfs.pathToUri(relPath) );
+                } catch (error) {
+                    console.error(error);
+                }
+            }
+            return;
+        }
+        this.engine?.notify(relPath, 'local');
     }
 
     /**
@@ -367,13 +445,14 @@ export class LocalReplicaSCMProvider extends BaseSCM {
             ));
         }
 
+        this.engine?.dispose();
+        const engine = this.engine = this.createEngine();
         this.vfsWatcher = vscode.workspace.createFileSystemWatcher(
             new vscode.RelativePattern( this.vfs.origin, '**/*' )
         );
         this.localWatcher = vscode.workspace.createFileSystemWatcher(
             new vscode.RelativePattern( this.baseUri.path, '**/*' )
         );
-        await this.overwrite();
 
         const syncOnFileChange = vscode.workspace
             .getConfiguration('overleaf-workshop.localReplica.syncOnFileChange')
@@ -382,11 +461,12 @@ export class LocalReplicaSCMProvider extends BaseSCM {
         // By default, only explicit editor saves push file modifications. Users who
         // rely on external tools can opt into file-system change events instead.
         // Keep these listeners mutually exclusive so an editor save is not pushed twice.
+        // Modifications that were not pushed are picked up by the next full sync.
         const localChangeListener = syncOnFileChange
             ? this.localWatcher.onDidChange(async uri => await this.syncToVFS(uri, 'update'))
             : vscode.workspace.onDidSaveTextDocument(doc => this.onDocumentSaved(doc));
 
-        return [
+        const listeners = [
             // sync from vfs to local
             this.vfsWatcher.onDidChange(async uri => await this.syncFromVFS(uri, 'update')),
             this.vfsWatcher.onDidCreate(async uri => await this.syncFromVFS(uri, 'update')),
@@ -396,7 +476,33 @@ export class LocalReplicaSCMProvider extends BaseSCM {
             localChangeListener,
             this.localWatcher.onDidCreate(async uri => await this.syncToVFS(uri, 'update')),
             this.localWatcher.onDidDelete(async uri => await this.syncToVFS(uri, 'delete')),
+            new vscode.Disposable(() => engine.dispose()),
         ];
+
+        // The first sync runs in the background. The listeners above are already active,
+        // so changes on either side keep syncing when it fails or is cancelled.
+        this.firstSyncDone = this.firstSync();
+        return listeners;
+    }
+
+    private async firstSync() {
+        const retry = vscode.l10n.t('Retry');
+        let message: string | undefined;
+        try {
+            if (!await this.syncAll()) {
+                message = vscode.l10n.t('The first sync of "{path}" was cancelled. Only changes made from now on are synced.', {path: this.baseUri.fsPath});
+            }
+        } catch (error) {
+            console.error('Local Replica: the first sync failed.', error);
+            this.log(`[sync] failed: ${String((error as Error)?.message ?? error)}`);
+            message = vscode.l10n.t('The first sync of "{path}" failed: {error}. Only changes made from now on are synced.', {path: this.baseUri.fsPath, error: String((error as Error)?.message ?? error)});
+        }
+        if (message!==undefined) {
+            // the answer may never come, so the first sync counts as done before it
+            vscode.window.showWarningMessage(message, retry).then(choice => {
+                if (choice===retry) { this.firstSync(); }
+            });
+        }
     }
 
     writeFile(relPath: string, content: Uint8Array): Thenable<void> {
@@ -469,7 +575,18 @@ export class LocalReplicaSCMProvider extends BaseSCM {
     }
 
     get settingItems(): SettingItem[] {
+        const conflictCount = this.engine?.conflicts.length ?? 0;
+        const conflictItems: SettingItem[] = conflictCount===0 ? [] : [{
+            label: vscode.l10n.t('Resolve sync conflicts ({count}) ...', {count: conflictCount}),
+            callback: async () => { await this.showConflicts(); },
+        }];
         return [
+            ...conflictItems,
+            // sync both sides, including local changes that were not made in the editor
+            {
+                label: vscode.l10n.t('Sync all files now'),
+                callback: async () => { await this.firstSync(); },
+            },
             // configure ignore patterns
             {
                 label: vscode.l10n.t('Configure sync ignore patterns ...'),
