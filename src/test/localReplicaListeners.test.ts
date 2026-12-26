@@ -1,5 +1,7 @@
 /* eslint-disable @typescript-eslint/naming-convention -- mirrors the 'vscode' export names */
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import Module = require('module');
 
@@ -128,7 +130,9 @@ describe('LocalReplicaSCMProvider when the first sync fails', () => {
             getProjectSCMPersist: () => ({ settings: {} }),
             setProjectSCMPersist: () => {},
         };
-        const scm = new LocalReplicaSCMProvider(vfs, Uri.file('/home/user/project'));
+        // the local side is read from the disk
+        const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'replica-listeners-')));
+        const scm = new LocalReplicaSCMProvider(vfs, Uri.file(folder));
 
         const triggers = await scm.triggers;
         await settle();
@@ -137,10 +141,12 @@ describe('LocalReplicaSCMProvider when the first sync fails', () => {
         assert.match(w.warnings[0], /EAI_AGAIN/);
 
         // a file created afterwards is still uploaded
-        const local = w.watchers.find(watcher => watcher.pattern.base==='/home/user/project')!;
-        w.localFiles.set('/home/user/project/new.tex', new TextEncoder().encode('new'));
-        for (const handler of local.handlers.create ?? []) { await handler(Uri.file('/home/user/project/new.tex')); }
+        const local = w.watchers.find(watcher => watcher.pattern.base===folder)!;
+        fs.writeFileSync(path.join(folder, 'new.tex'), 'new');
+        for (const handler of local.handlers.create ?? []) { await handler(Uri.file(path.join(folder, 'new.tex'))); }
+        await scm.engine.idle();
         await settle();
+        fs.rmSync(folder, {recursive: true, force: true});
         assert.deepStrictEqual(w.remoteWrites, ['/project/new.tex']);
     });
 });
