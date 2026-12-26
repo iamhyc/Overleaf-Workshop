@@ -513,6 +513,86 @@ describe('replicaSync local edits made during a sync', () => {
     });
 });
 
+describe('replicaSync paths that lead outside the folder', () => {
+    let outer: string, dir: string;
+    const memory = () => {
+        const files = new Map<string, Uint8Array>();
+        const writes: string[] = [];
+        return {files, writes, side: {
+            list: async (skip: (relPath: string) => boolean) => [...files.keys()].filter(file => !skip(file)),
+            read: async (relPath: string) => files.get(relPath),
+            write: async (relPath: string, content: Uint8Array) => { writes.push(relPath); files.set(relPath, content); },
+            remove: async (relPath: string) => { files.delete(relPath); },
+            removeDirIfEmpty: async () => {},
+        }};
+    };
+    const engineFor = (remoteSide: any) => new ReplicaSyncEngine({
+        local: new LocalFolderSide(dir), remote: remoteSide, stateDir: path.join(dir, '.overleaf'),
+        isIgnored: () => false, settleMs: 5, retryDelayMs: 0,
+    });
+    beforeEach(() => {
+        outer = fs.mkdtempSync(path.join(os.tmpdir(), 'replica-'));
+        dir = path.join(outer, 'project');
+        fs.mkdirSync(dir);
+    });
+    afterEach(() => fs.rmSync(outer, {recursive: true, force: true}));
+
+    it('never writes a remote file whose name climbs out of the folder', async () => {
+        const remote = memory();
+        remote.files.set('/../escaped.txt', new TextEncoder().encode('x'));
+        remote.files.set('/a/../../escaped2.txt', new TextEncoder().encode('x'));
+        remote.files.set('/ok.tex', new TextEncoder().encode('ok'));
+        const engine = engineFor(remote.side);
+        await engine.syncAll();
+        engine.notify('/../escaped.txt', 'remote');
+        await engine.idle();
+        assert.deepStrictEqual(fs.readdirSync(outer), ['project']);
+        assert.strictEqual(fs.readFileSync(path.join(dir, 'ok.tex'), 'utf-8'), 'ok');
+        engine.dispose();
+    });
+
+    it('never writes into .git or .vscode, whatever the ignore patterns are', async () => {
+        const remote = memory();
+        remote.files.set('/.vscode/tasks.json', new TextEncoder().encode('{}'));
+        remote.files.set('/sub/.GIT/hooks/pre-commit', new TextEncoder().encode('#!/bin/sh'));
+        remote.files.set('/.latexmkrc', new TextEncoder().encode('$pdf_mode = 1;'));
+        const engine = engineFor(remote.side);
+        await engine.syncAll();
+        assert.ok(!fs.existsSync(path.join(dir, '.vscode')));
+        assert.ok(!fs.existsSync(path.join(dir, 'sub')));
+        assert.ok(fs.existsSync(path.join(dir, '.latexmkrc')), 'other dot files still sync');
+        engine.dispose();
+    });
+
+    it('neither reads nor writes through a symbolic link', async () => {
+        fs.writeFileSync(path.join(outer, 'secret.txt'), 'secret');
+        fs.mkdirSync(path.join(outer, 'elsewhere'));
+        fs.symlinkSync(path.join(outer, 'secret.txt'), path.join(dir, 'link.txt'));
+        fs.symlinkSync(path.join(outer, 'elsewhere'), path.join(dir, 'linked'));
+        const remote = memory();
+        remote.files.set('/link.txt', new TextEncoder().encode('from the project'));
+        remote.files.set('/linked/new.txt', new TextEncoder().encode('from the project'));
+        const engine = engineFor(remote.side);
+        const report = await engine.syncAll();
+        assert.strictEqual(fs.readFileSync(path.join(outer, 'secret.txt'), 'utf-8'), 'secret');
+        assert.deepStrictEqual(fs.readdirSync(path.join(outer, 'elsewhere')), []);
+        assert.deepStrictEqual(remote.writes, [], 'the content behind the link is not uploaded');
+        assert.deepStrictEqual(report.failed.map(f => f.path).sort(), ['/link.txt', '/linked/new.txt']);
+        engine.dispose();
+    });
+
+    it('ignores entries of a tampered sync index', async () => {
+        fs.mkdirSync(path.join(dir, '.overleaf', 'sync-base'), {recursive: true});
+        fs.writeFileSync(path.join(dir, '.overleaf', 'sync-base', 'index.json'), JSON.stringify({version: 1, files: {
+            '/../../victim.txt': {hash: 'a'.repeat(64), text: true},
+            '/a.tex': {hash: '../../x', text: true},
+            '/b.tex': {hash: 'b'.repeat(64), text: true},
+        }}));
+        const store = new BaseStore(path.join(dir, '.overleaf', 'sync-base'));
+        assert.deepStrictEqual(await store.paths(), ['/b.tex']);
+    });
+});
+
 describe('replicaSync isSafePath()', () => {
     it('accepts paths inside the folder only', () => {
         const { isSafePath } = require('../scm/replicaSync');

@@ -65,6 +65,13 @@ export function isSafePath(relPath: string): boolean {
     return relPath.slice(1).split('/').every(part => part!=='' && part!=='.' && part!=='..');
 }
 
+/** Folders a project must never write into, whatever the ignore patterns say. */
+const PROTECTED_FOLDERS = ['.git', '.vscode', '.overleaf'];
+function isProtectedPath(relPath: string): boolean {
+    const parts = relPath.toLowerCase().split('/');
+    return PROTECTED_FOLDERS.some(folder => parts.includes(folder));
+}
+
 export function hashOf(content: Uint8Array): string {
     return crypto.createHash('sha256').update(content).digest('hex');
 }
@@ -134,7 +141,25 @@ export function merge3(base: string, local: string, remote: string): string | un
 export class LocalFolderSide implements ReplicaSide {
     constructor(private readonly root: string) {}
 
-    private abs(relPath: string) { return path.join(this.root, ...relPath.split('/')); }
+    private abs(relPath: string) {
+        if (!isSafePath(relPath)) { throw new Error(`"${relPath}" is not a path inside the folder.`); }
+        return path.join(this.root, ...relPath.split('/'));
+    }
+
+    /**
+     * The absolute path of a file that is really inside the folder: neither the file nor one
+     * of its folders is a symbolic link. Returns `undefined` for a file behind a link.
+     */
+    private async inside(relPath: string): Promise<string | undefined> {
+        const file = this.abs(relPath);
+        const parts = relPath.slice(1).split('/');
+        for (let depth=1; depth<=parts.length; depth++) {
+            const stat = await fs.promises.lstat(path.join(this.root, ...parts.slice(0, depth))).catch(() => undefined);
+            if (stat===undefined) { break; } // the rest does not exist yet
+            if (stat.isSymbolicLink()) { return undefined; }
+        }
+        return file;
+    }
 
     async list(skip: (relPath: string) => boolean): Promise<string[]> {
         const files: string[] = [];
@@ -143,7 +168,7 @@ export class LocalFolderSide implements ReplicaSide {
             const dir = queue.shift()!;
             let entries: fs.Dirent[];
             try {
-                entries = await fs.promises.readdir(this.abs(dir), {withFileTypes: true});
+                entries = await fs.promises.readdir(path.join(this.root, ...dir.split('/')), {withFileTypes: true});
             } catch (error: any) {
                 if (error?.code==='ENOENT') { continue; }
                 throw error;
@@ -155,11 +180,8 @@ export class LocalFolderSide implements ReplicaSide {
                     if (!await this.isProject(relPath)) { queue.push(relPath + '/'); }
                 } else if (entry.isFile()) {
                     files.push(relPath);
-                } else if (entry.isSymbolicLink()) {
-                    // a link to a file is synced as that file, a link to a folder is not followed
-                    const stat = await fs.promises.stat(this.abs(relPath)).catch(() => undefined);
-                    if (stat?.isFile()) { files.push(relPath); }
                 }
+                // a symbolic link is never synced: it may point outside the folder
             }
         }
         return files;
@@ -183,7 +205,8 @@ export class LocalFolderSide implements ReplicaSide {
 
     async read(relPath: string): Promise<Uint8Array | undefined> {
         try {
-            return await fs.promises.readFile(this.abs(relPath));
+            const file = await this.inside(relPath);
+            return file===undefined ? undefined : await fs.promises.readFile(file);
         } catch (error: any) {
             if (error?.code==='ENOENT' || error?.code==='EISDIR' || error?.code==='ENOTDIR') { return undefined; }
             throw error;
@@ -191,18 +214,21 @@ export class LocalFolderSide implements ReplicaSide {
     }
 
     async write(relPath: string, content: Uint8Array): Promise<void> {
-        const file = this.abs(relPath);
+        const file = await this.inside(relPath);
+        if (file===undefined) { throw new Error(`"${relPath}" is behind a symbolic link and is not written.`); }
         await fs.promises.mkdir(path.dirname(file), {recursive: true});
         await fs.promises.writeFile(file, content);
     }
 
     async remove(relPath: string): Promise<void> {
-        await fs.promises.rm(this.abs(relPath), {force: true});
+        const file = await this.inside(relPath);
+        if (file!==undefined) { await fs.promises.rm(file, {force: true}); }
     }
 
     async removeDirIfEmpty(relPath: string): Promise<void> {
         try {
-            await fs.promises.rmdir(this.abs(relPath));
+            const dir = await this.inside(relPath);
+            if (dir!==undefined) { await fs.promises.rmdir(dir); }
         } catch {
             // not a folder, not empty, or already gone
         }
@@ -234,7 +260,14 @@ export class BaseStore {
         if (this.files===undefined) {
             try {
                 const index = JSON.parse(await fs.promises.readFile(this.indexFile, 'utf-8'));
-                this.files = (index?.version===1 && typeof index.files==='object' && index.files) || {};
+                const files = (index?.version===1 && typeof index.files==='object' && index.files) || {};
+                // the index is a file on disk: take only entries of the expected shape
+                this.files = {};
+                for (const [relPath, entry] of Object.entries<any>(files)) {
+                    if (isSafePath(relPath) && typeof entry?.hash==='string' && /^[0-9a-f]{64}$/.test(entry.hash)) {
+                        this.files[relPath] = {hash: entry.hash, text: entry.text===true};
+                    }
+                }
             } catch {
                 // no index yet, or an unreadable one: every file is then treated as never synced
                 this.files = {};
@@ -380,7 +413,7 @@ export class ReplicaSyncEngine {
 
     private skip = (relPath: string): boolean => {
         // a name from the remote must never lead outside the local folder
-        if (!isSafePath(relPath)) { return true; }
+        if (!isSafePath(relPath) || isProtectedPath(relPath)) { return true; }
         return relPath===this.statePath || relPath.startsWith(this.statePath + '/') || this.options.isIgnored(relPath);
     };
 
